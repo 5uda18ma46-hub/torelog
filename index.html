@@ -537,7 +537,7 @@
   /* 表示用のビルド番号。デプロイのたびに上げる。
      GitHub Pages は10分キャッシュするので、
      「今どのビルドが動いているか」が分からないと切り分けができない */
-  var APP_VERSION = "2026-10-18 #14";
+  var APP_VERSION = "2026-12-15 #15";
 
   /* --- 開発用ログ ---
      開発期間だけ、端末の中に操作と異常の履歴を残す。
@@ -726,6 +726,9 @@
     startWeight: 59.0,
     restSound: true,
     restVoice: true,
+    /* 声での読み上げ。iPhoneでは読み上げがYouTubeや音楽を止めてしまう
+       （iOSの音声合成はページの audioSession の指定を無視する）ので、既定は電子音 */
+    restSpeech: false,
     restPip: true,
     restVoiceRate: 0.85,
     keepAwake: true,
@@ -1295,7 +1298,9 @@
       pn.style.borderColor = "transparent";
       pn.innerHTML = '<div style="font-size:13.5px;line-height:1.6">' +
         S.patchNotes.map(esc).join("<br>") +
-        '<br><span style="color:var(--ink-2);font-size:12px">前のメニューは設定の「使わなくなったメニュー」から戻せます</span></div>';
+        (S.patchNotes.some(function (t) { return t.indexOf("メニュー") >= 0; }) ?
+          '<br><span style="color:var(--ink-2);font-size:12px">前のメニューは設定の「使わなくなったメニュー」から戻せます</span>' : "") +
+        '</div>';
       var ok = el("button", "ghost", "OK");
       ok.style.flex = "none";
       ok.addEventListener("click", function () { S.patchNotes = null; render(); });
@@ -1837,7 +1842,10 @@
     var firstOfPart = !s.exercises.some(function (o, j) {
       return j !== idx && o.snapshot.part === se.snapshot.part && o.sets.length > 0;
     });
-    var heavy = se.snapshot.restSec >= 150 && (m === "weight_reps" || m === "weighted_bw");
+    /* 重い種目 = バーベルで休憩2分以上（ベンチ・スクワット・RDL）。
+       以前は「休憩150秒以上」で決めていたが、#15で休憩を短くしたので器具で決める */
+    var heavy = !!exDef && exDef.gear === "barbell" && se.snapshot.restSec >= 120 &&
+      (m === "weight_reps" || m === "weighted_bw");
     var rows = firstOfPart || heavy ? warmupRows(exDef, m, se, se.sets.length ? se.sets[0].weight : firstW, heavy) : [];
     if (rows.length) {
       body.appendChild(el("div", "warmup",
@@ -2061,7 +2069,8 @@
         時間が来たときに音を鳴らせる。レストが終われば無音再生も止める。 */
 
   var Sound = (function () {
-    var alarmUrl = null, alarm = null, ready = false;
+    var alarm = null, ready = false;
+    var cueAudio = {};               /* 残り時間の電子音（1: ピッ / 2: ピピッ） */
     /* 直前に読み上げを頼んだ時刻。
        裏に回っている間に頼んだぶんは、前面に戻ってから少し遅れて再生されることがある。
        それを「詰まっている」と誤判定して取り消すと、案内がまるごと消える */
@@ -2091,11 +2100,9 @@
       return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
     }
 
-    function build() {
-      if (ready) return;
+    function tone(beats, sec) {
       var rate = 22050;
-      var beats = [[0.00, 0.12, 880], [0.20, 0.12, 880], [0.40, 0.45, 1175]];
-      var total = Math.round(rate * 1.0);
+      var total = Math.round(rate * sec);
       var a = new Float32Array(total);
       beats.forEach(function (b) {
         var st = Math.round(b[0] * rate), len = Math.round(b[1] * rate);
@@ -2104,17 +2111,33 @@
           a[st + i] += Math.sin(2 * Math.PI * b[2] * (i / rate)) * 0.5 * env;
         }
       });
-      alarmUrl = wav(a, rate);
-      alarm = new Audio(alarmUrl);
-      alarm.preload = "auto";
+      var el = new Audio(wav(a, rate));
+      el.preload = "auto";
+      return el;
+    }
+
+    function build() {
+      if (ready) return;
+      alarm = tone([[0.00, 0.12, 880], [0.20, 0.12, 880], [0.40, 0.45, 1175]], 1.0);
+      cueAudio[1] = tone([[0.00, 0.18, 880]], 0.3);
+      cueAudio[2] = tone([[0.00, 0.12, 988], [0.18, 0.12, 988]], 0.4);
       ready = true;
     }
 
-    /* 音楽を止めずに一瞬だけ割り込む。カーナビの音声案内と同じ扱い。
-       "transient" は他のアプリの音を小さくするだけで、止めない */
+    function playEl(el) {
+      if (!el) return;
+      duck();
+      el.muted = false;
+      try { el.currentTime = 0; } catch (e) {}
+      el.play().catch(function (e) { DevLog.warn("sound", "電子音を鳴らせなかった", { error: e && e.name }); });
+    }
+
+    /* 他のアプリの音（PiPのYouTube・音楽）と混ぜて鳴らす。
+       "ambient" は止めも小さくもしない。"transient" は仕様上「小さくするかも」の扱いなので使わない。
+       ※ 声の読み上げ（speechSynthesis）にはこの指定が効かない。iPhoneでは読み上げると他の音が止まる */
     function duck() {
       try {
-        if (navigator.audioSession) navigator.audioSession.type = "transient";
+        if (navigator.audioSession) navigator.audioSession.type = "ambient";
       } catch (e) {}
     }
 
@@ -2122,7 +2145,19 @@
       arm: function () {
         build();
         duck();
-        /* 音声合成もタップの流れの中で一度起こしておく */
+        /* 電子音もタップの流れの中で一度鳴らしておく（無音で。iOSはタップ外の初回再生を拒むため） */
+        [cueAudio[1], cueAudio[2], alarm].forEach(function (el) {
+          try {
+            el.muted = true;
+            var pl = el.play();
+            /* 直後に本当に鳴らした（playEl が消音を外した）ときは止めない */
+            var un = function () { if (!el.muted) return; try { el.pause(); el.currentTime = 0; } catch (e) {} el.muted = false; };
+            if (pl && pl.then) pl.then(un, un); else un();
+          } catch (e) { el.muted = false; }
+        });
+        /* 音声合成もタップの流れの中で一度起こしておく。
+           これ自体がYouTubeを止めるので、声で読み上げる設定のときだけ */
+        if (!DB.settings.restSpeech) return;
         try {
           if (window.speechSynthesis) {
             var u = new SpeechSynthesisUtterance(" ");
@@ -2133,9 +2168,15 @@
       alarm: function () {
         build();
         if (!alarm || !DB.settings.restSound) return;
-        duck();
-        try { alarm.currentTime = 0; } catch (e) {}
-        alarm.play().catch(function () {});
+        playEl(alarm);
+      },
+      /* 残り時間の案内。既定は電子音、声の設定なら読み上げ */
+      cue: function (n, text) {
+        if (!DB.settings.restVoice) return;
+        if (DB.settings.restSpeech) { this.say(text); return; }
+        build();
+        playEl(cueAudio[n]);
+        DevLog.info("sound", "電子音: " + text);
       },
       /* 前面に戻ったときの手当て。取り消しはせず、止まっていれば再開させるだけ */
       unstick: function () {
@@ -2159,7 +2200,7 @@
         this.say(p0.text);
       },
       say: function (text) {
-        if (!DB.settings.restVoice) return;
+        if (!DB.settings.restVoice || !DB.settings.restSpeech) return;
         if (!window.speechSynthesis) { DevLog.warn("speech", "この端末は読み上げに非対応"); return; }
         duck();
         try {
@@ -2402,6 +2443,8 @@
   }
   function startRest(sec, label) {
     if (!sec) return;
+    /* 記録のタップの流れの中なので、ここで音の再生許可を取り直す（途中でページが読み直された場合に備える） */
+    Sound.arm();
     /* 前のレストの「終了2.5秒後に消す」が残っていると、新しいレストまで消してしまう */
     clearTimeout(restStopTimer);
     restEndsAt = Date.now() + sec * 1000;
@@ -2432,7 +2475,7 @@
       /* 裏から戻ってきたときに、とっくに過ぎた案内を今さら読み上げない。
          残り40秒で「残り1分」と聞こえると、かえって判断を誤る */
       var delay = at - left;
-      if (delay <= 5) Sound.say(c[1]);
+      if (delay <= 5) Sound.cue(at === 60 ? 1 : 2, c[1]);
       else DevLog.warn("cue-missed", c[1] + " を読み上げ損ねた（" + delay + "秒 遅れ）",
         { left: left });
     });
@@ -3124,21 +3167,29 @@
     rowBtn(p, "Googleドライブ同期", driveStatusLine(), "", function () { push("sync", null); });
 
     p = group("レストタイマー", null,
-      "読み上げはトレログを開いている間だけ動きます。iPhoneはWebアプリが裏に回ると数秒で止めるためです。" +
+      "残り時間の案内はトレログを開いている間だけ動きます。iPhoneはWebアプリが裏に回ると数秒で止めるためです。" +
       "音楽は他のアプリで流したままで大丈夫です");
     if (WakeLock.supported()) {
-      switchRow(p, "トレーニング中は画面を消さない", "開いたまま置いておけば、見なくても読み上げが届きます",
+      switchRow(p, "トレーニング中は画面を消さない", "開いたまま置いておけば、見なくても案内が届きます",
         DB.settings.keepAwake, function () {
           DB.settings.keepAwake = !DB.settings.keepAwake; save("settings"); render();
         });
     } else {
       rowBtn(p, "画面を消さない", "この端末では使えません", "", null, true);
     }
-    switchRow(p, "音声で残りを知らせる", "残り1分 / 残り15秒 / 終了。音楽は止まらず一瞬小さくなるだけです",
+    switchRow(p, "残り時間を音で知らせる", "残り1分はピッ、残り15秒はピピッ。YouTubeや音楽は止まりません。マナーモードだと鳴りません",
       DB.settings.restVoice, function () {
         DB.settings.restVoice = !DB.settings.restVoice; save("settings"); render();
       });
     if (DB.settings.restVoice) {
+      switchRow(p, "電子音の代わりに声で読み上げる", "iPhoneでは読み上げのたびにYouTubeや音楽が止まります（iOSの制約）",
+        DB.settings.restSpeech, function () {
+          DB.settings.restSpeech = !DB.settings.restSpeech; save("settings");
+          Sound.arm(); Sound.cue(1, "残り1分");
+          render();
+        });
+    }
+    if (DB.settings.restVoice && DB.settings.restSpeech) {
       chipRow(p, [{ id: "0.7", label: "かなりゆっくり" }, { id: "0.85", label: "ゆっくり" },
         { id: "1", label: "ふつう" }], String(DB.settings.restVoiceRate || 0.85), function (id) {
         DB.settings.restVoiceRate = Number(id); save("settings");
@@ -4335,6 +4386,41 @@
           if (v.targetWeight != null) e.targetSetAt = now;
           if (e.archived) e.archived = false;
         });
+        save("exercises");
+      }
+    },
+    {
+      /* 休憩時間の短縮（2026-12-15 本人の希望）。[旧, 新] 秒。
+         今もプログラム表どおりの値の種目だけ変える。自分で変えた値は触らない。
+         ほとんどが旧値のままのときだけ動くので、あとで手で旧値に戻しても再適用されない */
+      id: "2026-12-15-rest",
+      note: "休憩時間を短くしました（種目の設定からいつでも変えられます）",
+      rest: {
+        ex_bench_press:      [180, 120],
+        ex_squat:            [180, 120],
+        ex_rdl:              [150, 120],
+        ex_weighted_pullup:  [120, 75],
+        ex_incline_db_press: [120, 75],
+        ex_leg_press:        [120, 75],
+        ex_shoulder_press:   [90, 60],
+        ex_seated_row:       [90, 60],
+        ex_leg_curl:         [90, 60],
+        ex_side_raise:       [60, 45],
+        ex_incline_db_curl:  [60, 45],
+        ex_pushdown:         [60, 45],
+        ex_calf_raise:       [60, 45]
+      },
+      matches: function () {
+        var r = this.rest;
+        return Object.keys(r).filter(function (id) {
+          var e = exById(id);
+          return e && e.restSec === r[id][0];
+        });
+      },
+      needed: function () { return this.matches().length >= 10; },
+      apply: function () {
+        var r = this.rest;
+        this.matches().forEach(function (id) { exById(id).restSec = r[id][1]; });
         save("exercises");
       }
     }
